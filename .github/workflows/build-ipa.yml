@@ -188,6 +188,23 @@ jobs:
           echo "--- 补丁后的关键改动 ---"
           git --no-pager diff --stat
 
+      - name: 修复上游编译错误（weak let → weak var）
+        run: |
+          python3 - <<'PYEOF'
+          import sys
+          path = "Sources/Coda/Core/Player/Streaming/Playback/Audio Source/RemoteAudioSource.swift"
+          src = open(path, encoding="utf-8").read()
+          old = "nonisolated(unsafe) weak let weakSelf = self"
+          new = "nonisolated(unsafe) weak var weakSelf = self"
+          if old in src:
+              open(path, "w", encoding="utf-8").write(src.replace(old, new))
+              print("已修复: weak let -> weak var")
+          elif new in src:
+              print("已修复过，跳过")
+          else:
+              sys.exit("未找到目标行，上游代码可能已变化")
+          PYEOF
+
       - name: 解析 Swift 依赖
         run: |
           xcodebuild -resolvePackageDependencies \
