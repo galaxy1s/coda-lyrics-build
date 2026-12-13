@@ -1,0 +1,244 @@
+name: Build unsigned IPA
+
+# 在你自己 fork 的仓库里运行，源码和补丁都从上游仓库拉取，fork 里只需要有这一个文件。
+# 触发方式：创建/推送这个文件会自动跑一次；也可以在 Actions 页面点 "Run workflow"。
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: 环境信息
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+
+      - name: 拉取 Coda v0.1.6 源码
+        uses: actions/checkout@v4
+        with:
+          repository: Wow-CaiCai/Coda
+          ref: 575e3643f752dd57f2a50dbded71237a168fd890
+          fetch-depth: 1
+
+      - name: 应用"锁屏 / 车载歌词"补丁
+        run: |
+          cat > "$RUNNER_TEMP/lyrics.patch" <<'PATCH_EOF'
+          diff --git a/Sources/Coda/Core/Player/LyricsCursor.swift b/Sources/Coda/Core/Player/LyricsCursor.swift
+          index 28be0ca..8957eb1 100644
+          --- a/Sources/Coda/Core/Player/LyricsCursor.swift
+          +++ b/Sources/Coda/Core/Player/LyricsCursor.swift
+          @@ -89,9 +89,19 @@ final class LyricsCursor: ObservableObject {
+                   let active = Set(position.activeLyricIDs.compactMap { indicesByID[$0] })
+                   if activeIndex != index { activeIndex = index }
+                   if activeIndices != active { activeIndices = active }
+          +        pushActiveLineToNowPlaying(index)
+                   return position
+               }
+           
+          +    /// Mirrors the current lyric line into the system Now Playing metadata so
+          +    /// the lock screen and CarPlay can show a one-line lyric, the way NetEase's
+          +    /// "lock-screen lyrics" does. `updateLyricLine` no-ops when unchanged, so
+          +    /// calling it on every position sample is cheap.
+          +    private func pushActiveLineToNowPlaying(_ index: Int?) {
+          +        let text = index.flatMap { lines.indices.contains($0) ? lines[$0].text : nil }
+          +        NowPlayingManager.shared.updateLyricLine(text)
+          +    }
+          +
+               private func nextTransitionDelay() -> TimeInterval? {
+                   let position = publishPosition()
+                   guard let next = position.nextTransitionTime else { return nil }
+          diff --git a/Sources/Coda/Core/Player/NowPlayingManager.swift b/Sources/Coda/Core/Player/NowPlayingManager.swift
+          index 551a3b5..869728b 100644
+          --- a/Sources/Coda/Core/Player/NowPlayingManager.swift
+          +++ b/Sources/Coda/Core/Player/NowPlayingManager.swift
+          @@ -11,6 +11,17 @@ final class NowPlayingManager {
+               private var artworkTask: Task<Void, Never>?
+               private var playbackStateCancellables: Set<AnyCancellable> = []
+               private var info: [String: Any] = [:]
+          +    /// The track's real album title, restored whenever no lyric line is shown.
+          +    private var albumTitle: String?
+          +    /// The lyric line currently mirrored into the Now Playing metadata.
+          +    private var currentLyricText: String?
+          +
+          +    /// Whether the current lyric line replaces the album title on the lock
+          +    /// screen / CarPlay now-playing screen. Defaults to on; can be turned off
+          +    /// with `defaults write` or a Settings toggle using this key.
+          +    private var showsLyricsInNowPlaying: Bool {
+          +        UserDefaults.standard.object(forKey: "settings.nowPlayingLyrics") as? Bool ?? true
+          +    }
+           
+               private init() {}
+           
+          @@ -135,6 +146,10 @@ final class NowPlayingManager {
+               }
+           
+               func updateMetadata(for track: Track, duration: TimeInterval) {
+          +        albumTitle = track.album.name
+          +        // New track: drop the previous lyric until the cursor reports the new
+          +        // line, so the album title shows first instead of a stale lyric.
+          +        currentLyricText = nil
+                   info = [
+                       MPMediaItemPropertyTitle: track.name,
+                       MPMediaItemPropertyArtist: track.artistNames,
+          @@ -149,6 +164,7 @@ final class NowPlayingManager {
+                   MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+                   MPNowPlayingInfoCenter.default().playbackState = .playing
+                   refreshLikeState()
+          +        applyLyricToInfo()
+           
+                   artworkTask?.cancel()
+                   // 1024px: the lock screen's tap-to-fullscreen artwork presentation
+          @@ -167,6 +183,34 @@ final class NowPlayingManager {
+                   }
+               }
+           
+          +    /// Mirrors the current lyric line into the Now Playing album field, the way
+          +    /// NetEase / QQ Music do with their "lock-screen lyrics" switch: the lock
+          +    /// screen and CarPlay now-playing screen both read `MPNowPlayingInfoCenter`,
+          +    /// so a one-line summary of the current lyric shows up there. Pass nil (or an
+          +    /// empty string) when there is no lyric, and the real album title returns.
+          +    func updateLyricLine(_ text: String?) {
+          +        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+          +        let value = (trimmed?.isEmpty == false) ? trimmed : nil
+          +        guard currentLyricText != value else { return }
+          +        currentLyricText = value
+          +        applyLyricToInfo()
+          +    }
+          +
+          +    /// Rebuilds just the album field so a lyric line (when available and
+          +    /// enabled) replaces the album title, without touching the rest of the info.
+          +    private func applyLyricToInfo() {
+          +        guard !info.isEmpty else { return }
+          +        let album: String
+          +        if showsLyricsInNowPlaying, let lyric = currentLyricText {
+          +            album = lyric
+          +        } else {
+          +            album = albumTitle ?? ""
+          +        }
+          +        guard (info[MPMediaItemPropertyAlbumTitle] as? String) != album else { return }
+          +        info[MPMediaItemPropertyAlbumTitle] = album
+          +        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+          +    }
+          +
+               func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
+                   info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+                   info[MPNowPlayingInfoPropertyPlaybackRate] = rate
+          @@ -178,6 +222,8 @@ final class NowPlayingManager {
+                   artworkTask?.cancel()
+                   artworkTask = nil
+                   info = [:]
+          +        albumTitle = nil
+          +        currentLyricText = nil
+                   MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+                   MPNowPlayingInfoCenter.default().playbackState = .stopped
+                   MPRemoteCommandCenter.shared().likeCommand.isActive = false
+          diff --git a/Sources/Coda/Core/Storage/SettingsManager.swift b/Sources/Coda/Core/Storage/SettingsManager.swift
+          index a2bcd08..1eeba94 100644
+          --- a/Sources/Coda/Core/Storage/SettingsManager.swift
+          +++ b/Sources/Coda/Core/Storage/SettingsManager.swift
+          @@ -242,6 +242,7 @@ final class SettingsManager: ObservableObject {
+                   static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
+                   static let mixWithOtherApps = "settings.mixWithOtherApps"
+                   static let shakeToRotate = "settings.shakeToRotate"
+          +        static let nowPlayingLyrics = "settings.nowPlayingLyrics"
+                   #endif
+                   static let desktopLyricsCentered = "settings.desktopLyricsCentered"
+                   static let wideCoverFlowEnabled = "settings.wideCoverFlowEnabled"
+          @@ -476,6 +477,13 @@ final class SettingsManager: ObservableObject {
+               @Published var shakeToRotate: Bool {
+                   didSet { RunLog.setting("摇一摇切换横竖屏", oldValue, shakeToRotate); UserDefaults.standard.set(shakeToRotate, forKey: Keys.shakeToRotate) }
+               }
+          +
+          +    /// Show the current lyric line in place of the album title on the lock
+          +    /// screen and CarPlay now-playing screen, the way NetEase / QQ Music do
+          +    /// with their "lock-screen lyrics" switch.
+          +    @Published var nowPlayingLyrics: Bool {
+          +        didSet { RunLog.setting("锁屏与车载歌词", oldValue, nowPlayingLyrics); UserDefaults.standard.set(nowPlayingLyrics, forKey: Keys.nowPlayingLyrics) }
+          +    }
+               #endif
+           
+               /// Lock the desktop-lyrics capsule to the horizontal centre of the screen
+          @@ -559,6 +567,7 @@ final class SettingsManager: ObservableObject {
+                   keepNowPlayingAwake = defaults.bool(forKey: Keys.keepNowPlayingAwake)
+                   mixWithOtherApps = defaults.bool(forKey: Keys.mixWithOtherApps)
+                   shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
+          +        nowPlayingLyrics = defaults.object(forKey: Keys.nowPlayingLyrics) as? Bool ?? true
+                   #endif
+                   desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
+                   wideCoverFlowEnabled = defaults.object(forKey: Keys.wideCoverFlowEnabled) as? Bool ?? true
+          diff --git a/Sources/Coda/Features/Pages/SettingsView.swift b/Sources/Coda/Features/Pages/SettingsView.swift
+          index c52abf8..15726af 100644
+          --- a/Sources/Coda/Features/Pages/SettingsView.swift
+          +++ b/Sources/Coda/Features/Pages/SettingsView.swift
+          @@ -214,6 +214,7 @@ private struct GeneralSettingsPage: View {
+                       Section {
+                           toggle("播放页常亮", detail: "停留在播放页时屏幕不会自动锁定", isOn: $settings.keepNowPlayingAwake)
+                           toggle("允许与其他应用同时播放", detail: "锁屏、控制中心与车载将不显示播放的歌曲", isOn: $settings.mixWithOtherApps)
+          +                toggle("锁屏与车载歌词", detail: "在锁屏和 CarPlay 播放界面用当前歌词行替代专辑名", isOn: $settings.nowPlayingLyrics)
+                           if UIDevice.current.userInterfaceIdiom == .phone {
+                               toggle("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可切换", isOn: $settings.shakeToRotate)
+                           }
+          PATCH_EOF
+          git apply --verbose --whitespace=nowarn "$RUNNER_TEMP/lyrics.patch"
+          echo "--- 补丁后的关键改动 ---"
+          git --no-pager diff --stat
+
+      - name: 解析 Swift 依赖
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -workspace ios/CodaIOS.xcworkspace \
+            -scheme CodaIOS
+
+      - name: 归档（不签名）
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -workspace ios/CodaIOS.xcworkspace \
+            -scheme CodaIOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Coda.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            -skipPackagePluginValidation \
+            -skipMacroValidation 2>&1 | tee "$RUNNER_TEMP/archive.log"
+
+      - name: 打包成未签名 IPA
+        run: |
+          set -euo pipefail
+          APP_PATH=$(find "$RUNNER_TEMP/Coda.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' -print -quit)
+          echo "App: $APP_PATH"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist"
+          rm -rf "$RUNNER_TEMP/Payload"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP_PATH" "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP"
+          zip -qry Coda-0.1.6-lyrics-unsigned.ipa Payload
+          ls -lh Coda-0.1.6-lyrics-unsigned.ipa
+
+      - name: 上传 IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Coda-0.1.6-lyrics-unsigned
+          path: ${{ runner.temp }}/Coda-0.1.6-lyrics-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 失败时上传日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            ${{ runner.temp }}/archive.log
+            ${{ runner.temp }}/*.log
+          if-no-files-found: ignore
+          retention-days: 7
